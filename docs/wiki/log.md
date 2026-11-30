@@ -15,3 +15,5 @@
 ## [2026-10-26] update | Added customer 360, Persian search, tags, referral and feedback/NPS flows, dashboard customer desk, and removed tracked dependency artifacts.
 
 ## [2026-11-20] update | Frontend: live campaign review actions, single `?as_of` evaluation date across the dashboard, fewer requests, default journey creation, and accessibility fixes.
+
+## [2026-11-30] update | Added competitor-parity growth features: dynamic segments, churn/reorder predictions, customer portal, A/B experiments, and an estimated revenue forecast.

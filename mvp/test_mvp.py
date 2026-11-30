@@ -6,7 +6,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from mvp.api.main import app
-from mvp.api import automation, campaigns, customers, integrations, loyalty
+from mvp.api import automation, campaigns, customers, experiments, integrations, loyalty, segments
 from mvp.api.automation import next_send_time
 from engine.next_best_action import (
     DEMO_DATE, churn_risk_ratio, decide, latest_abandoned_cart,
@@ -489,3 +489,137 @@ class CustomerWorkspaceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SegmentTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        segments.reset()
+        self.addCleanup(segments.reset)
+        self.as_of = {"as_of": "2026-07-24"}
+
+    def test_preview_filters_by_rfm_segment_and_city(self):
+        response = self.client.post("/segments/preview", params=self.as_of, json={
+            "name": "وفادار تهران",
+            "rules": [
+                {"field": "rfm_segment", "operator": "eq", "value": "champion"},
+                {"field": "city", "operator": "eq", "value": "تهران"},
+            ],
+        })
+        self.assertEqual(response.status_code, 200)
+        ids = [item["customer_id"] for item in response.json()["sample"]]
+        self.assertTrue(ids)
+        self.assertTrue(all(item in {"C001", "C006", "C012"} for item in ids))
+        self.assertEqual(response.json()["member_count"], len(ids))
+
+    def test_numeric_rules_and_validation(self):
+        numeric = self.client.post("/segments/preview", params=self.as_of, json={
+            "name": "پرخرج", "rules": [{"field": "total_spend", "operator": "gte", "value": 20000000}],
+        })
+        self.assertEqual(numeric.status_code, 200)
+        self.assertTrue(all(item["total_spend"] >= 20_000_000 for item in numeric.json()["sample"]))
+
+        for body in (
+            {"name": "x", "rules": [{"field": "hacked", "operator": "eq", "value": 1}]},
+            {"name": "x", "rules": [{"field": "city", "operator": "gt", "value": 1}]},
+            {"name": "x", "rules": [{"field": "total_orders", "operator": "gt", "value": "abc"}]},
+            {"name": "x", "rules": []},
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.client.post("/segments/preview", json=body).status_code, 422)
+
+    def test_saved_segments_are_listed_and_unique(self):
+        body = {"name": "در خطر", "rules": [{"field": "churn_probability", "operator": "gte", "value": 0.5}]}
+        created = self.client.post("/segments", params=self.as_of, json=body)
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["segment_id"], 1)
+        self.assertEqual(self.client.post("/segments", json=body).status_code, 409)
+        self.assertEqual(len(self.client.get("/segments", params=self.as_of).json()), 1)
+        detail = self.client.get("/segments/1", params=self.as_of).json()
+        self.assertEqual(len(detail["customers"]), detail["member_count"])
+        self.assertEqual(self.client.delete("/segments/1").status_code, 200)
+        self.assertEqual(self.client.get("/segments/1").status_code, 404)
+
+    def test_predictions_and_portal(self):
+        summary = self.client.get("/predictions/summary", params=self.as_of).json()
+        self.assertTrue(summary["is_estimate"])
+        self.assertEqual(sum(item for item in summary["risk_bands"].values()), 17)
+        predictions = self.client.get("/predictions", params=self.as_of).json()
+        self.assertEqual(len(predictions), 17)
+        rates = [item["churn_probability"] for item in predictions]
+        self.assertEqual(rates, sorted(rates, reverse=True))
+        high = self.client.get("/predictions", params={"as_of": "2026-07-24", "risk_band": "high"}).json()
+        self.assertTrue(all(item["risk_band"] == "high" for item in high))
+        self.assertEqual(self.client.get("/predictions", params={"risk_band": "bogus"}).status_code, 422)
+        self.assertEqual(self.client.get("/predictions/NOPE").status_code, 404)
+
+        portal = self.client.get("/portal/C001", params=self.as_of)
+        self.assertEqual(portal.status_code, 200)
+        body = portal.json()
+        self.assertGreater(body["next_reward_points"], body["points_balance"] - 1)
+        self.assertGreater(body["points_to_next_reward"], 0)
+        self.assertNotIn("reason_fa", body)
+        self.assertEqual(self.client.get("/portal/NOPE").status_code, 404)
+
+
+class ExperimentTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        experiments.reset()
+        self.addCleanup(experiments.reset)
+
+    def experiment(self):
+        return self.client.post("/experiments", json={
+            "name": "متن یادآوری",
+            "variants": [{"name": "کنترل"}, {"name": "صمیمی"}],
+        })
+
+    def test_assignment_is_deterministic_and_validated(self):
+        experiment = self.experiment()
+        self.assertEqual(experiment.status_code, 201)
+        first = self.client.post("/experiments/1/assign", params={"customer_id": "C001"}).json()["variant"]
+        second = self.client.post("/experiments/1/assign", params={"customer_id": "C001"}).json()["variant"]
+        self.assertEqual(first, second)
+        self.assertIn(first, {"کنترل", "صمیمی"})
+        self.assertEqual(self.client.post("/experiments/1/assign", params={"customer_id": "NOPE"}).status_code, 404)
+        self.assertEqual(self.client.post("/experiments", json={"name": "x", "variants": [{"name": "a"}]}).status_code, 422)
+        self.assertEqual(self.client.post("/experiments", json={
+            "name": "x", "variants": [{"name": "a"}, {"name": "a"}],
+        }).status_code, 422)
+
+    def test_outcomes_require_assignment_and_report_lift(self):
+        self.experiment()
+        blocked = self.client.post("/experiments/1/outcomes", json={"customer_id": "C001", "converted": True})
+        self.assertEqual(blocked.status_code, 409)
+
+        # Assign every customer, then convert all of one variant only.
+        assignments = {
+            customer_id: self.client.post("/experiments/1/assign", params={"customer_id": customer_id}).json()["variant"]
+            for customer_id in load_customers()
+        }
+        for customer_id, variant in assignments.items():
+            self.client.post("/experiments/1/outcomes", json={
+                "customer_id": customer_id, "converted": variant == "صمیمی", "revenue_toman": 500_000,
+            })
+        result = self.client.get("/experiments/1").json()
+        rates = {item["name"]: item["conversion_rate"] for item in result["variants"]}
+        self.assertEqual(rates["صمیمی"], 1.0)
+        self.assertEqual(rates["کنترل"], 0.0)
+        self.assertTrue(result["is_conclusive"])
+        self.assertEqual(result["leader"], "صمیمی")
+        self.assertIn("note_fa", result)
+
+    def test_forecast_is_labelled_as_estimate(self):
+        response = self.client.get("/forecast", params={"as_of": "2026-07-24"})
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertTrue(data["is_estimate"])
+        self.assertIn("acceptance_rates", data["assumptions"])
+        self.assertGreater(data["estimated_revenue_toman"], 0)
+        self.assertGreaterEqual(data["estimated_revenue_toman"], data["estimated_net_toman"])
+        self.assertTrue(data["by_action"])
+        single = self.client.get("/forecast/C001", params={"as_of": "2026-07-24"}).json()
+        self.assertTrue(single["is_estimate"])
+        self.assertEqual(self.client.get("/forecast/NOPE").status_code, 404)

@@ -10,13 +10,15 @@ from typing import Annotated, Optional
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 if __package__:
-    from . import automation, campaigns, customers, integrations, loyalty
+    from . import automation, campaigns, customers, experiments, integrations, loyalty, segments
 else:
     import automation
     import campaigns
     import customers
+    import experiments
     import integrations
     import loyalty
+    import segments
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,7 +38,7 @@ app = FastAPI(
     description="Synthetic-data demo with a review-only campaign queue, loyalty club, "
     "automation journeys, and store integrations. Dates control signal evaluation only; "
     "customer aggregates remain a fixed snapshot; no message is ever sent.",
-    version="0.5.0",
+    version="0.6.0",
 )
 
 allow_origins = [origin.strip() for origin in os.getenv("VAFA_CORS_ORIGINS", "").split(",") if origin.strip()]
@@ -85,6 +87,8 @@ app.include_router(campaigns.router)
 app.include_router(loyalty.router)
 app.include_router(automation.router)
 app.include_router(integrations.router)
+app.include_router(segments.router)
+app.include_router(experiments.router)
 
 
 @app.get("/next-best-action", response_model=list[NextBestAction])

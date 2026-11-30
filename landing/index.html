@@ -167,6 +167,19 @@
   .customer-form label{display:grid;gap:4px;flex:1;min-width:160px;}
   .customer-form input,.customer-form select{padding:10px;border:1px solid var(--line);border-radius:10px;font:inherit;background:#fff;color:var(--ink);}
   .customer-form button{min-height:44px;padding:8px 16px;border:1px solid var(--line);border-radius:10px;font:inherit;cursor:pointer;}
+  .growth-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;}
+  .growth-card{border:1px solid var(--line);border-radius:18px;padding:16px;background:rgba(246,251,249,.82);}
+  .growth-card h3{font-size:14px;color:var(--accent-dark);margin-bottom:4px;}
+  .growth-card p{font-size:12px;color:var(--muted);margin-bottom:10px;}
+  .chip-row{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;}
+  .chip-btn{border:1px solid var(--line);background:#fff;border-radius:999px;padding:6px 11px;font:inherit;font-size:11px;color:var(--accent-dark);cursor:pointer;}
+  .chip-btn[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#fff;}
+  .band-list{display:grid;gap:7px;}
+  .band-row{display:grid;grid-template-columns:1fr auto;align-items:center;gap:6px;font-size:12px;color:var(--muted);}
+  .band-bar{height:6px;border-radius:999px;background:rgba(19,61,53,.12);overflow:hidden;}
+  .band-bar span{display:block;height:100%;border-radius:999px;background:var(--accent);}
+  .growth-read{margin-top:10px;font-size:12px;color:var(--muted);min-height:2.4em;line-height:1.8;}
+  @media (max-width:860px){.growth-grid{grid-template-columns:1fr;}}
   .navlinks ul{display:flex;gap:20px;list-style:none;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;max-width:100%;}
   .navlinks a{color:var(--accent-dark);}
   .navlinks ul::-webkit-scrollbar{display:none;}
@@ -184,6 +197,7 @@
         <li><a href="#features">امکانات</a></li>
         <li><a href="#workspace">داشبورد نمونه</a></li>
         <li><a href="#customers">میز مشتریان</a></li>
+        <li><a href="#growth">آزمایشگاه رشد</a></li>
         <li><a href="#demo">نمونه‌ی تصمیم</a></li>
       </ul>
       <a class="cta" href="#waitlist">ثبت‌نام لیست انتظار</a>
@@ -426,6 +440,35 @@
     </form>
     <p id="customer-operation" role="status"></p>
     <p id="feedback-summary" role="status"></p>
+  </div>
+</section>
+
+<section id="growth">
+  <div class="wrap panel">
+    <div class="panel-head">
+      <h2 id="growth-title">آزمایشگاه رشد</h2>
+      <span class="campaign-count">بخش پویا، پیش‌بینی ریزش و بازده تخمینی برای همین داده</span>
+    </div>
+    <div class="growth-grid">
+      <div class="growth-card">
+        <h3>بخش پویا</h3>
+        <p>یک قاعده را انتخاب کنید تا همین حالا اعضای آن از سرویس شمرده شوند.</p>
+        <div class="chip-row" id="segment-presets" aria-label="قاعده‌های آماده"></div>
+        <div class="growth-read" id="segment-read" role="status">در حال آماده‌سازی…</div>
+      </div>
+      <div class="growth-card">
+        <h3>پیش‌بینی ریزش و خرید بعدی</h3>
+        <p>توزیع باند ریسک و شمار مشتری‌هایی که زمان خرید بعدی‌شان گذشته است.</p>
+        <div class="band-list" id="risk-bands"></div>
+        <div class="growth-read" id="risk-read" role="status"></div>
+      </div>
+      <div class="growth-card">
+        <h3>بازده تخمینی</h3>
+        <p>درآمد برآوردی بر پایه‌ی نرخ پذیرش فرضی؛ قطعی نیست.</p>
+        <div class="band-list" id="forecast-rows"></div>
+        <div class="growth-read" id="forecast-read" role="status">در حال محاسبه…</div>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -815,6 +858,80 @@
     loadFeedbackSummary();
   };
   loadCustomers();
+  const growthPresets = [
+    {label: 'در خطر ریزش', rules: [{field: 'churn_probability', operator: 'gte', value: 0.5}]},
+    {label: 'وفادار پرخرج', rules: [{field: 'rfm_segment', operator: 'eq', value: 'champion'}, {field: 'avg_order_value', operator: 'gte', value: 1000000}]},
+    {label: 'تازه‌وارد قابل بازاریابی', rules: [{field: 'rfm_segment', operator: 'eq', value: 'new'}, {field: 'accepts_marketing', operator: 'eq', value: true}]},
+    {label: 'خرید عقب‌افتاده', rules: [{field: 'days_since_purchase', operator: 'gte', value: 45}]},
+  ];
+  const presetRow = document.querySelector('#segment-presets');
+  const segmentRead = document.querySelector('#segment-read');
+  const riskBands = document.querySelector('#risk-bands');
+  const riskRead = document.querySelector('#risk-read');
+  const forecastRows = document.querySelector('#forecast-rows');
+  const forecastRead = document.querySelector('#forecast-read');
+  const riskLabels = {critical: 'بحرانی', high: 'بالا', medium: 'متوسط', low: 'کم'};
+  const previewSegment = async (preset, button) => {
+    presetRow.querySelectorAll('.chip-btn').forEach(item => item.setAttribute('aria-pressed', 'false'));
+    button.setAttribute('aria-pressed', 'true');
+    segmentRead.textContent = 'در حال شمارش…';
+    const response = await fetch(withDate('/segments/preview'), {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: preset.label, rules: preset.rules}),
+    }).catch(() => null);
+    const body = response && response.ok ? await response.json() : null;
+    if (!body) {
+      segmentRead.textContent = 'برای شمارش زنده، صفحه را از مسیر /dashboard سرویس باز کنید.';
+      return;
+    }
+    const names = body.sample.slice(0, 4).map(item => item.name).join('، ');
+    segmentRead.textContent = `${body.member_count.toLocaleString('fa-IR')} مشتری در «${preset.label}»${names ? ` — ${names}` : ''}.`;
+  };
+  growthPresets.forEach(preset => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'chip-btn';
+    button.setAttribute('aria-pressed', 'false');
+    button.textContent = preset.label;
+    button.addEventListener('click', () => previewSegment(preset, button));
+    presetRow.append(button);
+  });
+  const loadGrowth = async () => {
+    const [risk, estimate] = await Promise.all([
+      fetch(withDate('/predictions/summary')).then(response => response.ok ? response.json() : null).catch(() => null),
+      fetch(withDate('/forecast')).then(response => response.ok ? response.json() : null).catch(() => null),
+    ]);
+    if (risk) {
+      riskBands.replaceChildren();
+      const top = Math.max(...Object.values(risk.risk_bands), 1);
+      ['critical', 'high', 'medium', 'low'].forEach(band => {
+        const count = risk.risk_bands[band] || 0;
+        const row = document.createElement('div');
+        row.className = 'band-row';
+        row.innerHTML = `<span>${riskLabels[band]}</span><span>${count.toLocaleString('fa-IR')}</span><div class="band-bar" style="grid-column:1/-1"><span style="width:${Math.round(100 * count / top)}%"></span></div>`;
+        riskBands.append(row);
+      });
+      riskRead.textContent = `${risk.replenishment_due.toLocaleString('fa-IR')} مشتری از زمان خرید بعدی‌شان گذشته است. این اعداد برآورد قاعده‌محورند، نه مدل آموزش‌دیده.`;
+    }
+    if (estimate) {
+      forecastRows.replaceChildren();
+      estimate.by_action.slice(0, 4).forEach(row => {
+        const item = document.createElement('div');
+        item.className = 'band-row';
+        const label = actionLabels[row.action_type] || row.action_type;
+        item.innerHTML = `<span>${label}</span><span>${row.estimated_net_toman.toLocaleString('fa-IR')} تومان</span>`;
+        forecastRows.append(item);
+      });
+      forecastRead.textContent = `بازده تخمینی ${estimate.estimated_net_toman.toLocaleString('fa-IR')} تومان روی ${estimate.customers_forecast.toLocaleString('fa-IR')} مشتری — بر پایه‌ی نرخ پذیرش فرضی.`;
+    }
+    if (!risk && !estimate) {
+      riskRead.textContent = 'در حالت استاتیک، پیش‌بینی و بازده از سرویس خوانده نمی‌شوند.';
+      forecastRead.textContent = 'در حالت استاتیک، پیش‌بینی و بازده از سرویس خوانده نمی‌شوند.';
+    }
+  };
+  loadGrowth();
+
   Promise.resolve().then(loadLiveActions).then(loadLiveLoyalty).catch(() => {
     dataSource.textContent = 'اتصال کامل به API برقرار نیست؛ داده‌ها ممکن است نمونه یا ناقص باشند.';
   });

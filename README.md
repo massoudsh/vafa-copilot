@@ -100,7 +100,7 @@ Docker Compose uses host networking only while building so pip can use the host 
 
 متن اصلی پیشنهاد در `original_message_fa` نگه داشته می‌شود تا تصمیم‌های ویرایش‌شده قابل ردیابی باشند.
 
-## میز مشتریان، باشگاه مشتریان، مسیر خودکار و اتصال‌ها
+## میز مشتریان، باشگاه، مسیر خودکار، بخش پویا، پیش‌بینی، آزمایش A/B و اتصال‌ها
 
 سه ماژول دیگر روی همان داده‌ی ساختگی کار می‌کنند؛ وضعیتشان در حافظه است و با ری‌استارت پاک می‌شود. اعداد اعتبار و کوپن فقط محاسباتی است و روی سفارش واقعی اعمال نمی‌شود.
 
@@ -125,6 +125,13 @@ Docker Compose uses host networking only while building so pip can use the host 
 | `POST /integrations/webhooks` با `{"url": "https://...", "events": ["campaign.approved"]}` | ثبت وبهوک و دریافت secret امضا |
 | `POST /integrations/webhooks/{id}/deliveries` | محاسبه‌ی امضای HMAC-SHA256 و برنامه‌ی تلاش مجدد (`?simulate_failure=true`) |
 | `GET|POST /integrations/branches` | فهرست شهرها با تعداد مشتری و علامت‌گذاری شعبه |
+| `POST /segments/preview` با `{"name": "...", "rules": [...]}` | شمارش زنده‌ی یک بخش پویا؛ فیلدهای مجاز: بخش RFM، سطح، شهر، نسبت/احتمال ریزش، تعداد/مبلغ خرید، روز از آخرین خرید، رضایت بازاریابی و برچسب |
+| `POST /segments` و `GET /segments[/{id}]` | ذخیره، فهرست و حذف بخش‌های پویا (حداکثر ۵۰، نام یکتا) |
+| `GET /predictions` و `/predictions/summary` | احتمال ریزش قاعده‌محور، باند ریسک، تاریخ تخمینی خرید بعدی و مشتری‌های عقب‌افتاده |
+| `GET /portal/{customer_id}` | نمای مشتری‌محور: سطح، امتیاز، فاصله تا پاداش بعدی، اعتبار کیف پول و کوپن‌های فعال |
+| `POST /experiments` و `GET /experiments[/{id}]` | آزمایش A/B با تخصیص قطعی مشتری، ثبت نتیجه و نرخ تبدیل هر نسخه |
+| `POST /experiments/{id}/outcomes` | ثبت تبدیل و درآمد برای مشتری اختصاص‌یافته؛ نتیجه با آزمون z دو-نسبتی و p < 0.05 خلاصه می‌شود |
+| `GET /forecast[/{customer_id}]` | بازده تخمینی بر پایه‌ی AOV و نرخ پذیرش فرضی هر اقدام؛ صریحاً `is_estimate` است |
 
 پیش‌نویس مسئله‌های آینده با اولویت و معیار پذیرش در [`docs/future-issues.json`](docs/future-issues.json) است؛ این‌ها **در GitHub ثبت نشده‌اند**. وضعیت Issueهای آنلاین نیز در این اجرا قابل بررسی نبود. پیش از اتصال داده‌ی واقعی، احراز هویت و جداسازی فروشگاه‌ها ضروری است.
 
