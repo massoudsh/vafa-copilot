@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    VAFA_DB_PATH=/app/var/vafa.db
 
 WORKDIR /app
 
@@ -11,10 +12,14 @@ RUN pip install --no-cache-dir -r /app/mvp/requirements.txt \
     && groupadd --gid 10001 vafa \
     && useradd --uid 10001 --gid vafa --no-create-home vafa
 
+COPY mvp/store.py /app/mvp/store.py
+COPY mvp/tenancy.py /app/mvp/tenancy.py
 COPY mvp/api /app/mvp/api
 COPY mvp/engine /app/mvp/engine
 COPY mvp/data /app/mvp/data
 COPY landing/index.html /app/landing/index.html
+
+RUN mkdir -p /app/var && chown -R 10001:10001 /app/var
 
 USER 10001:10001
 

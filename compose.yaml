@@ -7,6 +7,9 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       VAFA_CORS_ORIGINS: "${VAFA_CORS_ORIGINS:-}"
+      VAFA_DB_PATH: /app/var/vafa.db
+    volumes:
+      - vafa-data:/app/var
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
@@ -16,3 +19,6 @@ services:
       - no-new-privileges:true
     init: true
     restart: unless-stopped
+
+volumes:
+  vafa-data:

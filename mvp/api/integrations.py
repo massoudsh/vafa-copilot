@@ -21,6 +21,13 @@ from pydantic import BaseModel, Field
 
 from engine.next_best_action import load_customers, run_all
 
+try:
+    from mvp.store import store
+    from mvp.tenancy import current_tenant
+except ModuleNotFoundError:  # imported as a top-level module by mvp/api/main.py
+    from store import store
+    from tenancy import current_tenant
+
 router = APIRouter(prefix="/integrations", tags=["integrations"])
 
 SCOPES = ("customers:read", "recommendations:read", "campaigns:read", "webhooks:write")
@@ -123,22 +130,22 @@ class Delivery:
     next_retry_at: Optional[datetime]
 
 
-_tokens: dict[str, Token] = {}
-_webhooks: dict[str, Webhook] = {}
-_deliveries: list[Delivery] = []
-_branches: set[str] = set()
-_next_delivery_id = 1
+MODULE = "integrations"
 _lock = Lock()
 
 
-def reset() -> None:
-    global _next_delivery_id
-    with _lock:
-        _tokens.clear()
-        _webhooks.clear()
-        _deliveries.clear()
-        _branches.clear()
-        _next_delivery_id = 1
+def _state(tenant: str | None = None) -> dict:
+    return store.load(tenant or current_tenant(), MODULE, lambda: {
+        "tokens": {}, "webhooks": {}, "deliveries": [], "branches": set(), "next_delivery_id": 1,
+    })
+
+
+def _save(state: dict, tenant: str | None = None) -> None:
+    store.save(tenant or current_tenant(), MODULE, state)
+
+
+def reset(tenant: str | None = None) -> None:
+    store.clear(tenant or current_tenant(), MODULE)
 
 
 def sign(secret: str, body: str) -> str:
@@ -148,7 +155,7 @@ def sign(secret: str, body: str) -> str:
 def require_scope(authorization: Optional[str], scope: str) -> Token:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="توکن دسترسی ارسال نشده است")
-    token = _tokens.get(authorization.split(" ", 1)[1].strip())
+    token = _state()["tokens"].get(authorization.split(" ", 1)[1].strip())
     if token is None or token.revoked:
         raise HTTPException(status_code=401, detail="توکن دسترسی نامعتبر است")
     if scope not in token.scopes:
@@ -157,7 +164,7 @@ def require_scope(authorization: Optional[str], scope: str) -> Token:
 
 
 def _find_webhook(webhook_id: str) -> Webhook:
-    webhook = _webhooks.get(webhook_id)
+    webhook = _state()["webhooks"].get(webhook_id)
     if webhook is None:
         raise HTTPException(status_code=404, detail="وبهوک یافت نشد")
     return webhook
@@ -176,21 +183,26 @@ def create_token(request: TokenRequest):
         created_on=date.today(),
     )
     with _lock:
-        _tokens[token.token] = token
+        state = _state()
+        state["tokens"][token.token] = token
+        _save(state)
     return TokenResponse(**token.__dict__)
 
 
 @router.get("/tokens", response_model=list[TokenResponse])
 def list_tokens():
-    return [TokenResponse(**token.__dict__) for token in _tokens.values()]
+    return [TokenResponse(**token.__dict__) for token in _state()["tokens"].values()]
 
 
 @router.delete("/tokens/{token_id}", response_model=TokenResponse)
 def revoke_token(token_id: str):
-    for token in _tokens.values():
-        if token.token_id == token_id:
-            token.revoked = True
-            return TokenResponse(**token.__dict__)
+    with _lock:
+        state = _state()
+        for token in state["tokens"].values():
+            if token.token_id == token_id:
+                token.revoked = True
+                _save(state)
+                return TokenResponse(**token.__dict__)
     raise HTTPException(status_code=404, detail="توکن یافت نشد")
 
 
@@ -212,7 +224,9 @@ def create_webhook(request: WebhookRequest):
         signing_secret=secrets.token_urlsafe(32),
     )
     with _lock:
-        _webhooks[webhook.webhook_id] = webhook
+        state = _state()
+        state["webhooks"][webhook.webhook_id] = webhook
+        _save(state)
     return WebhookResponse(webhook_id=webhook.webhook_id, url=webhook.url, events=webhook.events, signing_secret=webhook.signing_secret)
 
 
@@ -224,7 +238,7 @@ def list_webhooks():
             "deliveries": webhook.deliveries, "retries": webhook.retries, "failures": webhook.failures,
             "status": webhook.status,
         }
-        for webhook in _webhooks.values()
+        for webhook in _state()["webhooks"].values()
     ]
 
 
@@ -237,8 +251,8 @@ def deliver(webhook_id: str, request: DeliveryRequest, simulate_failure: Annotat
         raise HTTPException(status_code=422, detail="این وبهوک برای این رویداد ثبت نشده است")
     body = json.dumps({"event": request.event, "data": request.payload, "webhook_id": webhook_id}, ensure_ascii=False, sort_keys=True)
     signature = sign(webhook.signing_secret, body)
-    global _next_delivery_id
     with _lock:
+        state = _state()
         webhook.deliveries += 1
         if simulate_failure:
             # The first attempt fails; the retry is queued but not executed.
@@ -257,9 +271,10 @@ def deliver(webhook_id: str, request: DeliveryRequest, simulate_failure: Annotat
             if webhook.consecutive_failures >= FAILING_AFTER:
                 webhook.status = WebhookStatus.failing
             note = "ارسال ناموفق بود؛ در صف تلاش مجدد با تأخیر قرار گرفت."
-        delivery = Delivery(_next_delivery_id, webhook_id, request.event, body, signature, attempts, delivered, next_retry)
-        _next_delivery_id += 1
-        _deliveries.append(delivery)
+        delivery = Delivery(state["next_delivery_id"], webhook_id, request.event, body, signature, attempts, delivered, next_retry)
+        state["next_delivery_id"] += 1
+        state["deliveries"].append(delivery)
+        _save(state)
     return DeliveryReceipt(
         delivery_id=delivery.delivery_id, webhook_id=webhook_id, event=request.event,
         signature=signature, attempts=attempts, delivered=delivered,
@@ -273,7 +288,7 @@ def list_deliveries(webhook_id: str):
     return [
         {"delivery_id": d.delivery_id, "event": d.event, "attempts": d.attempts,
          "delivered": d.delivered, "signature": d.signature, "body": d.body}
-        for d in _deliveries if d.webhook_id == webhook_id
+        for d in _state()["deliveries"] if d.webhook_id == webhook_id
     ]
 
 
@@ -283,7 +298,7 @@ def list_branches():
     for customer in load_customers().values():
         counts[customer.city] = counts.get(customer.city, 0) + 1
     return [
-        BranchResponse(city=city, is_branch=city in _branches, customer_count=count)
+        BranchResponse(city=city, is_branch=city in _state()["branches"], customer_count=count)
         for city, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
     ]
 
@@ -297,15 +312,19 @@ def add_branch(request: BranchRequest):
     if city not in counts:
         raise HTTPException(status_code=404, detail="شعبه‌ای با این شهر در داده‌ها نیست")
     with _lock:
-        _branches.add(city)
+        state = _state()
+        state["branches"].add(city)
+        _save(state)
     return BranchResponse(city=city, is_branch=True, customer_count=counts[city])
 
 
 @router.delete("/branches/{city}", response_model=BranchResponse)
 def remove_branch(city: str):
     with _lock:
-        if city not in _branches:
+        state = _state()
+        if city not in state["branches"]:
             raise HTTPException(status_code=404, detail="این شهر به‌عنوان شعبه ثبت نشده است")
-        _branches.discard(city)
+        state["branches"].discard(city)
+        _save(state)
     count = sum(1 for customer in load_customers().values() if customer.city == city)
     return BranchResponse(city=city, is_branch=False, customer_count=count)

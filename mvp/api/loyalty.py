@@ -1,7 +1,7 @@
 """Loyalty programme for the synthetic MVP: RFM segments, points, wallet credit, coupons.
 
-State lives in memory and is lost on restart; no credit is ever spent and no
-coupon is ever redeemed against a real order.
+State is tenant-scoped and persisted; no credit is ever spent and no coupon
+is ever redeemed against a real order.
 """
 
 from __future__ import annotations
@@ -17,6 +17,13 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from engine.next_best_action import DEMO_DATE, Customer, churn_risk_ratio, load_customers
+
+try:
+    from mvp.store import store
+    from mvp.tenancy import current_tenant
+except ModuleNotFoundError:  # imported as a top-level module by mvp/api/main.py
+    from store import store
+    from tenancy import current_tenant
 
 router = APIRouter(prefix="/loyalty", tags=["loyalty"])
 
@@ -132,22 +139,22 @@ class Coupon:
     redeemed_on: Optional[date] = None
 
 
-_points: dict[str, list[PointsRecord]] = {}
-_credit: list[CreditGrantRecord] = []
-_coupons: dict[str, Coupon] = {}
-_next_grant_id = 1
-_coupon_counter = 0
+MODULE = "loyalty"
 _lock = Lock()
 
 
-def reset() -> None:
-    global _next_grant_id, _coupon_counter
-    with _lock:
-        _points.clear()
-        _credit.clear()
-        _coupons.clear()
-        _next_grant_id = 1
-        _coupon_counter = 0
+def _state(tenant: str | None = None) -> dict:
+    return store.load(tenant or current_tenant(), MODULE, lambda: {
+        "points": {}, "credit": [], "coupons": {}, "next_grant_id": 1, "coupon_counter": 0,
+    })
+
+
+def _save(state: dict, tenant: str | None = None) -> None:
+    store.save(tenant or current_tenant(), MODULE, state)
+
+
+def reset(tenant: str | None = None) -> None:
+    store.clear(tenant or current_tenant(), MODULE)
 
 
 def rfm_scores(c: Customer, as_of: date) -> tuple[int, int, int]:
@@ -208,7 +215,7 @@ def entry_points(c: Customer, as_of: date) -> list[PointsRecord]:
 def points_balance(customer_id: str, as_of: date) -> int:
     customer = _customer(customer_id)
     earned = sum(record.points for record in entry_points(customer, as_of))
-    manual = sum(record.points for record in _points.get(customer_id, []))
+    manual = sum(record.points for record in _state()["points"].get(customer_id, []))
     return earned + manual
 
 
@@ -225,7 +232,7 @@ def _grant_response(grant: CreditGrantRecord) -> CreditResponse:
 
 def _active_credit(customer_id: str, as_of: date) -> list[CreditGrantRecord]:
     return [
-        grant for grant in _credit
+        grant for grant in _state()["credit"]
         if grant.customer_id == customer_id and grant.expires_on >= as_of and grant.remaining_toman > 0
     ]
 
@@ -251,7 +258,7 @@ def _coupon_response(coupon: Coupon, as_of: date) -> CouponResponse:
 
 
 def _find_coupon(code: str) -> Coupon:
-    coupon = _coupons.get(code.strip().upper())
+    coupon = _state()["coupons"].get(code.strip().upper())
     if coupon is None:
         raise HTTPException(status_code=404, detail="کد تخفیف یافت نشد")
     return coupon
@@ -283,7 +290,7 @@ def customer_profile(customer_id: str, as_of: AsOf = None):
 def get_points(customer_id: str, as_of: AsOf = None):
     as_of = as_of or date.today()
     customer = _customer(customer_id)
-    records = entry_points(customer, as_of) + _points.get(customer_id, [])
+    records = entry_points(customer, as_of) + _state()["points"].get(customer_id, [])
     return PointsSummary(
         customer_id=customer_id,
         points_balance=sum(record.points for record in records),
@@ -301,9 +308,11 @@ def earn_points(customer_id: str, entry: PointsEntry, as_of: AsOf = None):
     if entry.points < 0 and entry.points + points_balance(customer_id, as_of) < 0:
         raise HTTPException(status_code=422, detail="موجودی امتیاز کافی نیست")
     with _lock:
-        _points.setdefault(customer_id, []).append(
+        state = _state()
+        state["points"].setdefault(customer_id, []).append(
             PointsRecord(customer_id, entry.points, entry.reason.strip(), entry.source, as_of)
         )
+        _save(state)
     return get_points(customer_id, as_of)
 
 
@@ -312,19 +321,20 @@ def grant_credit(customer_id: str, grant: CreditGrant):
     _customer(customer_id)
     as_of = date.today()
     with _lock:
+        state = _state()
         if grant.points > points_balance(customer_id, as_of):
             raise HTTPException(status_code=422, detail="موجودی امتیاز برای تبدیل به اعتبار کافی نیست")
         amount = grant.points * CREDIT_TOMAN_PER_POINTS
-        global _next_grant_id
         record = CreditGrantRecord(
-            _next_grant_id, customer_id, amount,
+            state["next_grant_id"], customer_id, amount,
             as_of + timedelta(days=grant.valid_days), amount,
         )
-        _next_grant_id += 1
-        _credit.append(record)
-        _points.setdefault(customer_id, []).append(
+        state["next_grant_id"] += 1
+        state["credit"].append(record)
+        state["points"].setdefault(customer_id, []).append(
             PointsRecord(customer_id, -grant.points, "تبدیل امتیاز به اعتبار خرید", "credit_grant", as_of)
         )
+        _save(state)
     return _grant_response(record)
 
 
@@ -339,15 +349,16 @@ def list_credit(customer_id: str, as_of: AsOf = None):
 def issue_coupon(request: CouponRequest):
     _customer(request.customer_id)
     as_of = date.today()
-    global _coupon_counter
     with _lock:
-        _coupon_counter += 1
-        code = f"VAFA-{_coupon_counter:04d}"
+        state = _state()
+        state["coupon_counter"] += 1
+        code = f"VAFA-{state['coupon_counter']:04d}"
         coupon = Coupon(
             code, request.customer_id, request.discount_toman, CouponStatus.active,
             as_of, as_of + timedelta(days=request.expires_in_days),
         )
-        _coupons[code] = coupon
+        state["coupons"][code] = coupon
+        _save(state)
     return _coupon_response(coupon, as_of)
 
 
@@ -355,7 +366,7 @@ def issue_coupon(request: CouponRequest):
 def list_coupons(customer_id: Annotated[Optional[str], Query()] = None, as_of: AsOf = None):
     as_of = as_of or date.today()
     return [
-        _coupon_response(c, as_of) for c in _coupons.values()
+        _coupon_response(c, as_of) for c in _state()["coupons"].values()
         if customer_id is None or c.customer_id == customer_id
     ]
 
@@ -385,8 +396,11 @@ def validate_coupon(code: str, check: CouponValidation):
 
 @router.post("/coupons/{code}/revoke", response_model=CouponResponse)
 def revoke_coupon(code: str):
-    coupon = _find_coupon(code)
-    if coupon.redeemed_on is not None:
-        raise HTTPException(status_code=409, detail="کد تخفیف قبلاً استفاده شده است")
-    coupon.status = CouponStatus.revoked
+    with _lock:
+        state = _state()
+        coupon = _find_coupon(code)
+        if coupon.redeemed_on is not None:
+            raise HTTPException(status_code=409, detail="کد تخفیف قبلاً استفاده شده است")
+        coupon.status = CouponStatus.revoked
+        _save(state)
     return _coupon_response(coupon, date.today())

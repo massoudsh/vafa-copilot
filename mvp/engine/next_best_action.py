@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Optional
@@ -38,6 +38,7 @@ class Customer:
     opt_in_whatsapp: bool
     opt_in_instagram: bool
     do_not_disturb: bool
+    first_purchase_date: Optional[date] = None
 
 
 @dataclass
@@ -72,6 +73,7 @@ def load_customers() -> dict[str, Customer]:
                 opt_in_whatsapp=row["opt_in_whatsapp"] == "1",
                 opt_in_instagram=row["opt_in_instagram"] == "1",
                 do_not_disturb=row["do_not_disturb"] == "1",
+                first_purchase_date=parse_date(row["first_purchase_date"]) if row.get("first_purchase_date") else None,
             )
     return customers
 
@@ -168,8 +170,17 @@ def build_message(action_type: str, name: str, item: str = "", cashback_pct: int
     return template.format(name=name, item=item or "محصول موردعلاقه‌تون", cashback_pct=cashback_pct)
 
 
-def decide(c: Customer, cart_events: list[dict], convs: list[dict], as_of: Optional[date] = None) -> NextBestAction:
+def decide(c: Customer, cart_events: list[dict], convs: list[dict], as_of: Optional[date] = None,
+           overrides: Optional[dict] = None) -> NextBestAction:
+    """Rules are evaluated in priority order; the first match wins.
+
+    ``overrides`` lets callers replace consent and frequency fields with values
+    observed at runtime (for example a delivery ledger) without changing the
+    synthetic snapshot on disk.
+    """
     as_of = as_of or date.today()
+    if overrides:
+        c = replace(c, **{key: value for key, value in overrides.items() if value is not None})
     channel = pick_channel(c)
     fatigued = c.messages_last_30d >= 4
 

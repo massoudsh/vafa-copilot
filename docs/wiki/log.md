@@ -17,3 +17,5 @@
 ## [2026-11-20] update | Frontend: live campaign review actions, single `?as_of` evaluation date across the dashboard, fewer requests, default journey creation, and accessibility fixes.
 
 ## [2026-11-30] update | Added competitor-parity growth features: dynamic segments, churn/reorder predictions, customer portal, A/B experiments, and an estimated revenue forecast.
+
+## [2026-12-03] update | Added persistence and tenant isolation, delivery ledger, experiment power planning and holdout, incremental attribution, and CLV/cohort analysis.

@@ -1,6 +1,7 @@
 **
 !mvp/
 !mvp/requirements.txt
+!mvp/*.py
 !mvp/api/
 !mvp/api/*.py
 !mvp/engine/
@@ -11,3 +12,5 @@
 !landing/index.html
 !Dockerfile
 !compose.yaml
+var/
+*.db

@@ -468,6 +468,19 @@
         <div class="band-list" id="forecast-rows"></div>
         <div class="growth-read" id="forecast-read" role="status">در حال محاسبه…</div>
       </div>
+      <div class="growth-card">
+        <h3>ارزش طول عمر و درآمد افزایشی</h3>
+        <p>بالاترین CLV برآوردی و درآمد افزایشی اندازه‌گیری‌شده در برابر هولداوت.</p>
+        <div class="band-list" id="clv-rows"></div>
+        <div class="growth-read" id="clv-read" role="status">در حال محاسبه…</div>
+      </div>
+      <div class="growth-card">
+        <h3>سهمیه‌ی پیام مشتری انتخاب‌شده</h3>
+        <p>مصرف سقف ۴ پیام در ۳۰ روز، بر اساس دفتر ارسال واقعی.</p>
+        <div class="band-list"><div class="band-row"><span>مصرف‌شده</span><span id="cap-used">—</span></div>
+          <div class="band-bar"><span id="cap-bar" style="width:0%"></span></div></div>
+        <div class="growth-read" id="cap-read" role="status">یک مشتری را از فهرست انتخاب کنید.</div>
+      </div>
     </div>
   </div>
 </section>
@@ -569,6 +582,26 @@
   const detail = document.querySelector('#action-detail');
   const filters = document.querySelectorAll('.filter');
   const dataSource = document.querySelector('#data-source');
+  const clvRows = document.querySelector('#clv-rows');
+  const clvRead = document.querySelector('#clv-read');
+  const capUsed = document.querySelector('#cap-used');
+  const capBar = document.querySelector('#cap-bar');
+  const capRead = document.querySelector('#cap-read');
+  const loadCap = async customerId => {
+    if (!customerId) return;
+    const response = await fetch(withDate(`/delivery/caps/${encodeURIComponent(customerId)}`)).catch(() => null);
+    const body = response && response.ok ? await response.json() : null;
+    if (!body) {
+      capRead.textContent = 'برای دیدن سهمیه، صفحه را از مسیر /dashboard باز کنید.';
+      return;
+    }
+    capUsed.textContent = `${body.used.toLocaleString('fa-IR')} از ${body.limit.toLocaleString('fa-IR')}`;
+    capBar.style.width = `${Math.round(100 * body.used / body.limit)}%`;
+    capRead.textContent = body.remaining
+      ? `${body.remaining.toLocaleString('fa-IR')} پیام دیگر در ${body.window_days.toLocaleString('fa-IR')} روز مجاز است.`
+      : 'سقف پیام پر شده؛ پیشنهاد فروش برای این مشتری متوقف می‌شود.';
+  };
+
   let actions = mockActions;
   const renderActions = (filter = 'all') => {
     const visible = actions.filter(item =>
@@ -623,6 +656,7 @@
     const points = pointsByCustomer[item.id] ?? item.points;
     document.querySelector('#customer-points').textContent = points == null ? '—' : points.toLocaleString('fa-IR');
     document.querySelector('#journey-status').textContent = 'بدون برنامه';
+    loadCap(item.id);
   };
   document.querySelectorAll('[data-loyalty]').forEach(button => button.addEventListener('click', async () => {
     const customerId = document.querySelector('#customer-segment').dataset.customerId;
@@ -898,9 +932,11 @@
     presetRow.append(button);
   });
   const loadGrowth = async () => {
-    const [risk, estimate] = await Promise.all([
+    const [risk, estimate, clv, attribution] = await Promise.all([
       fetch(withDate('/predictions/summary')).then(response => response.ok ? response.json() : null).catch(() => null),
       fetch(withDate('/forecast')).then(response => response.ok ? response.json() : null).catch(() => null),
+      fetch(withDate('/clv')).then(response => response.ok ? response.json() : null).catch(() => null),
+      fetch('/attribution').then(response => response.ok ? response.json() : null).catch(() => null),
     ]);
     if (risk) {
       riskBands.replaceChildren();
@@ -925,9 +961,21 @@
       });
       forecastRead.textContent = `بازده تخمینی ${estimate.estimated_net_toman.toLocaleString('fa-IR')} تومان روی ${estimate.customers_forecast.toLocaleString('fa-IR')} مشتری — بر پایه‌ی نرخ پذیرش فرضی.`;
     }
+    if (clv) {
+      clvRows.replaceChildren();
+      clv.slice(0, 4).forEach(row => {
+        const item = document.createElement('div');
+        item.className = 'band-row';
+        item.innerHTML = `<span>${row.name}</span><span>${row.clv_toman.toLocaleString('fa-IR')} تومان</span>`;
+        clvRows.append(item);
+      });
+      const incremental = attribution ? attribution.incremental_revenue_toman.toLocaleString('fa-IR') : '—';
+      clvRead.textContent = `درآمد افزایشی اندازه‌گیری‌شده: ${incremental} تومان. CLV برآورد قاعده‌محور است.`;
+    }
     if (!risk && !estimate) {
       riskRead.textContent = 'در حالت استاتیک، پیش‌بینی و بازده از سرویس خوانده نمی‌شوند.';
       forecastRead.textContent = 'در حالت استاتیک، پیش‌بینی و بازده از سرویس خوانده نمی‌شوند.';
+      clvRead.textContent = 'در حالت استاتیک، CLV و درآمد افزایشی از سرویس خوانده نمی‌شوند.';
     }
   };
   loadGrowth();

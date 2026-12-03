@@ -42,11 +42,13 @@ The dashboard is at `/dashboard`, API docs at `/docs`, and the health check uses
 access, use an authenticated reverse proxy; do not expose this unauthenticated
 synthetic demo or load real customer data.
 
-The image runs as a non-root user with one Uvicorn worker. All mutable application
-state is in memory: restarting/recreating the container loses campaigns, points
-adjustments, coupons, referrals, feedback, tokens, and journeys. Multiple workers
-or replicas would each have independent state. No database or message delivery
-service is included. Compose uses a read-only filesystem and a temporary `/tmp`.
+The image runs as a non-root user with one Uvicorn worker. State is stored in SQLite
+at `/app/var/vafa.db` on the `vafa-data` volume, so campaigns, points, coupons,
+referrals, feedback, tokens, journeys, segments, experiments and delivery records
+survive container restarts and rebuilds. SQLite allows one writer, so keep a single
+worker; multiple replicas would each need their own database. No message delivery
+service is included: "delivered" means recorded in the ledger. Compose uses a
+read-only root filesystem with the database volume as the only writable path.
 `VAFA_CORS_ORIGINS` optionally allows specific frontend origins; it is not authentication.
 
 Only runtime Python files, synthetic CSV fixtures, and the dashboard are copied
@@ -133,7 +135,27 @@ Docker Compose uses host networking only while building so pip can use the host 
 | `POST /experiments/{id}/outcomes` | ثبت تبدیل و درآمد برای مشتری اختصاص‌یافته؛ نتیجه با آزمون z دو-نسبتی و p < 0.05 خلاصه می‌شود |
 | `GET /forecast[/{customer_id}]` | بازده تخمینی بر پایه‌ی AOV و نرخ پذیرش فرضی هر اقدام؛ صریحاً `is_estimate` است |
 
-پیش‌نویس مسئله‌های آینده با اولویت و معیار پذیرش در [`docs/future-issues.json`](docs/future-issues.json) است؛ این‌ها **در GitHub ثبت نشده‌اند**. وضعیت Issueهای آنلاین نیز در این اجرا قابل بررسی نبود. پیش از اتصال داده‌ی واقعی، احراز هویت و جداسازی فروشگاه‌ها ضروری است.
+## چند فروشگاهی، دفتر ارسال و سنجش
+
+وضعیت برنامه‌ای در SQLite ذخیره می‌شود (مسیر پیش‌فرض `var/vafa.db`، قابل تغییر با `VAFA_DB_PATH`) و هر درخواست زیر یک فروشگاه اجرا می‌شود. هدر `X-Tenant-Id` فروشگاه را مشخص می‌کند؛ بدون هدر، فروشگاه `demo` استفاده می‌شود. داده‌ی هر فروشگاه جداست و شناسه‌های تکراری در فروشگاه‌های مختلف تداخل ندارند. شناسه‌ی نامعتبر پاسخ ۴۰۰ می‌گیرد.
+
+| مسیر | کاری که انجام می‌دهد |
+|---|---|
+| `POST /delivery/sends` با هدر `Idempotency-Key` | ثبت ارسال در دفتر (وضعیت `queued`)؛ تکرار همان کلید همان ارسال را برمی‌گرداند |
+| `GET /delivery/sends?customer_id=` | فهرست ارسال‌های ثبت‌شده |
+| `GET /delivery/caps/{customer_id}` | مصرف و باقی‌مانده‌ی سقف ۴ پیام در ۳۰ روز |
+| `POST /delivery/unsubscribe` و `/resubscribe` | انصراف و بازگشت به تفکیک کانال |
+| `POST /campaigns/{id}/send` | ارسال کمپین تأییدشده؛ فقط `approved` مجاز است و تکرار کلید امن است |
+| `GET /clv[/{customer_id}]` | ارزش طول عمر برآوردی: AOV × تعداد خرید سالانه × افق ۲ سال × (۱ − احتمال ریزش) |
+| `GET /cohorts` | نرخ فعال‌بودن فعلی هر ماهِ اولین خرید (نه منحنی تاریخی؛ تاریخچه‌ی سفارش موجود نیست) |
+| `GET /attribution` | درآمد افزایشی اندازه‌گیری‌شده در برابر هولداوت هر آزمایش |
+| `GET /experiments/sample-size` | حجم نمونه‌ی لازم برای آزمون دو-نسبتی با توان ۸۰٪ |
+
+قواعد دفتر ارسال جایگزین فیلد ثابت CSV می‌شوند: تعداد پیام‌های ۳۰ روز از دفتر خوانده می‌شود (و هرگز کمتر از مقدار CSV نیست)، انصراف از یک کانال همان کانال را حذف می‌کند و انصراف از همه‌ی کانال‌ها باعث `suppress` می‌شود. هیچ پیامی واقعاً ارسال نمی‌شود؛ «تحویل‌شده» یعنی در دفتر ثبت شده است.
+
+آزمایش‌ها می‌توانند یک نسخه‌ی `holdout` داشته باشند (حداقل سه نسخه، کنترل اول). تا وقتی هر نسخه به حجم نمونه‌ی برنامه‌ریزی‌شده نرسد، هیچ نتیجه‌ای معنادار اعلام نمی‌شود.
+
+پیش‌نویس مسئله‌های آینده با اولویت و معیار پذیرش در [`docs/future-issues.json`](docs/future-issues.json) است؛ این‌ها **در GitHub ثبت نشده‌اند**. جداسازی فروشگاه‌ها و دفتر ارسال اکنون پیاده شده‌اند، اما احراز هویت کاربر هنوز وجود ندارد: هر کسی که هدر `X-Tenant-Id` را بداند به همان فروشگاه دسترسی دارد. پیش از داده‌ی واقعی، احراز هویت و مجوز فروشگاه لازم است.
 
 ## دیدن لندینگ‌پیج
 

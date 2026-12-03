@@ -1,7 +1,7 @@
 """Dynamic audiences, churn/reorder predictions, and the customer-facing portal.
 
 All figures are rule-based estimates over the synthetic snapshot; nothing is
-sent and every saved segment lives in memory only.
+sent and saved segments are tenant-scoped and persisted.
 """
 
 from __future__ import annotations
@@ -19,10 +19,17 @@ from engine.next_best_action import Customer, churn_risk_ratio, load_customers, 
 
 if __package__:
     from .customers import normalize
-    from .loyalty import profile, points_balance, rfm_segment, _active_credit, _coupons, _coupon_status
+    from .loyalty import profile, points_balance, rfm_segment, _active_credit, _coupon_status, _state as loyalty_state
 else:
     from customers import normalize
-    from loyalty import profile, points_balance, rfm_segment, _active_credit, _coupons, _coupon_status
+    from loyalty import profile, points_balance, rfm_segment, _active_credit, _coupon_status, _state as loyalty_state
+
+try:
+    from mvp.store import store
+    from mvp.tenancy import current_tenant
+except ModuleNotFoundError:  # imported as a top-level module by mvp/api/main.py
+    from store import store
+    from tenancy import current_tenant
 
 router = APIRouter(tags=["growth"])
 
@@ -92,16 +99,20 @@ class Segment:
     rules: list[Rule]
 
 
-_segments: dict[int, Segment] = {}
-_next_segment_id = 1
+MODULE = "segments"
 _lock = Lock()
 
 
-def reset() -> None:
-    global _next_segment_id
-    with _lock:
-        _segments.clear()
-        _next_segment_id = 1
+def _state(tenant: str | None = None) -> dict:
+    return store.load(tenant or current_tenant(), MODULE, lambda: {"segments": {}, "next_id": 1})
+
+
+def _save(state: dict, tenant: str | None = None) -> None:
+    store.save(tenant or current_tenant(), MODULE, state)
+
+
+def reset(tenant: str | None = None) -> None:
+    store.clear(tenant or current_tenant(), MODULE)
 
 
 def accepts_marketing(c: Customer) -> bool:
@@ -239,7 +250,7 @@ def _tags() -> dict[str, list[str]]:
             from . import customers as customer_module
         else:
             import customers as customer_module
-        return dict(customer_module._tags)
+        return dict(customer_module._state()["tags"])
     except Exception:
         return {}
 
@@ -273,28 +284,29 @@ def preview_segment(request: SegmentRequest, as_of: AsOf = None):
 def create_segment(request: SegmentRequest, as_of: AsOf = None):
     as_of = as_of or date.today()
     validate_rules(request.rules)
-    global _next_segment_id
     with _lock:
-        if len(_segments) >= MAX_SEGMENTS:
+        state = _state()
+        if len(state["segments"]) >= MAX_SEGMENTS:
             raise HTTPException(422, "سقف بخش‌های ذخیره‌شده پر شده است")
-        if any(segment.name == request.name for segment in _segments.values()):
+        if any(segment.name == request.name for segment in state["segments"].values()):
             raise HTTPException(409, "بخشی با این نام وجود دارد")
-        segment = Segment(_next_segment_id, request.name, request.rules)
-        _next_segment_id += 1
-        _segments[segment.segment_id] = segment
+        segment = Segment(state["next_id"], request.name, request.rules)
+        state["next_id"] += 1
+        state["segments"][segment.segment_id] = segment
+        _save(state)
     return _segment_response(segment, as_of)
 
 
 @router.get("/segments", response_model=list[SegmentResponse])
 def list_segments(as_of: AsOf = None):
     as_of = as_of or date.today()
-    return [_segment_response(segment, as_of) for segment in _segments.values()]
+    return [_segment_response(segment, as_of) for segment in _state()["segments"].values()]
 
 
 @router.get("/segments/{segment_id}")
 def get_segment(segment_id: int, as_of: AsOf = None):
     as_of = as_of or date.today()
-    segment = _segments.get(segment_id)
+    segment = _state()["segments"].get(segment_id)
     if segment is None:
         raise HTTPException(404, "بخش یافت نشد")
     found = members(segment.rules, as_of, _tags())
@@ -307,9 +319,12 @@ def get_segment(segment_id: int, as_of: AsOf = None):
 @router.delete("/segments/{segment_id}", response_model=SegmentResponse)
 def delete_segment(segment_id: int, as_of: AsOf = None):
     as_of = as_of or date.today()
-    segment = _segments.pop(segment_id, None)
-    if segment is None:
-        raise HTTPException(404, "بخش یافت نشد")
+    with _lock:
+        state = _state()
+        segment = state["segments"].pop(segment_id, None)
+        if segment is None:
+            raise HTTPException(404, "بخش یافت نشد")
+        _save(state)
     return _segment_response(segment, as_of)
 
 
@@ -358,7 +373,7 @@ def customer_portal(customer_id: str, as_of: AsOf = None):
     balance = points_balance(customer_id, as_of)
     credit = sum(grant.remaining_toman for grant in _active_credit(customer_id, as_of))
     coupons = [
-        coupon.code for coupon in _coupons.values()
+        coupon.code for coupon in loyalty_state()["coupons"].values()
         if coupon.customer_id == customer_id and _coupon_status(coupon, as_of).value == "active"
     ]
     try:
@@ -366,7 +381,7 @@ def customer_portal(customer_id: str, as_of: AsOf = None):
             from . import customers as customer_module
         else:
             import customers as customer_module
-        referrals = sum(1 for referred in customer_module._referrals.values() if referred == customer_id)
+        referrals = sum(1 for referred in customer_module._state()["referrals"].values() if referred == customer_id)
     except Exception:
         referrals = 0
     next_reward = (balance // REWARD_STEP_POINTS + 1) * REWARD_STEP_POINTS

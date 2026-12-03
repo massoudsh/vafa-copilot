@@ -6,7 +6,8 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from mvp.api.main import app
-from mvp.api import automation, campaigns, customers, experiments, integrations, loyalty, segments
+from mvp.api import automation, campaigns, customers, delivery, experiments, integrations, loyalty, segments
+from mvp.store import store
 from mvp.api.automation import next_send_time
 from engine.next_best_action import (
     DEMO_DATE, churn_risk_ratio, decide, latest_abandoned_cart,
@@ -14,6 +15,11 @@ from engine.next_best_action import (
     pick_channel, price_sensitivity_score, recent_complaint, run_all,
     shipping_sensitivity_score,
 )
+
+
+def setUpModule():
+    for module in (automation, campaigns, customers, delivery, experiments, integrations, loyalty, segments):
+        module.reset()
 
 
 class DecisionTests(unittest.TestCase):
@@ -114,6 +120,8 @@ class EndpointTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
+        delivery.reset()
+        self.addCleanup(delivery.reset)
 
     def test_root(self):
         response = self.client.get("/")
@@ -212,7 +220,9 @@ class CampaignTests(unittest.TestCase):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
         campaigns.reset()
+        delivery.reset()
         self.addCleanup(campaigns.reset)
+        self.addCleanup(delivery.reset)
         self.snapshot = {"as_of": "2026-07-24"}
 
     def create(self, *customer_ids):
@@ -419,7 +429,8 @@ class IntegrationTests(unittest.TestCase):
         hook = self.client.post("/integrations/webhooks", json={"url": "https://shop.example/hook", "events": ["campaign.approved"]}).json()
         ok = self.client.post(f"/integrations/webhooks/{hook['webhook_id']}/deliveries", json={"event": "campaign.approved", "payload": {"id": 1}}).json()
         self.assertTrue(ok["delivered"])
-        self.assertEqual(ok["signature"], integrations.sign(hook["signing_secret"], integrations._deliveries[-1].body))
+        stored = self.client.get(f"/integrations/webhooks/{hook['webhook_id']}/deliveries").json()[-1]
+        self.assertEqual(ok["signature"], integrations.sign(hook["signing_secret"], stored["body"]))
         self.assertEqual(self.client.post(f"/integrations/webhooks/{hook['webhook_id']}/deliveries", json={"event": "cart.abandoned"}).status_code, 422)
 
         failed = self.client.post(
@@ -623,3 +634,218 @@ class ExperimentTests(unittest.TestCase):
         single = self.client.get("/forecast/C001", params={"as_of": "2026-07-24"}).json()
         self.assertTrue(single["is_estimate"])
         self.assertEqual(self.client.get("/forecast/NOPE").status_code, 404)
+
+
+class TenancyTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        for tenant in ("demo", "shop-a", "shop-b"):
+            campaigns.reset(tenant)
+            delivery.reset(tenant)
+            loyalty.reset(tenant)
+        self.addCleanup(lambda: [campaigns.reset(t) for t in ("demo", "shop-a", "shop-b")])
+
+    def test_campaigns_are_isolated_per_tenant(self):
+        created = self.client.post("/campaigns", params={"customer_ids": "C001", "as_of": "2026-07-24"},
+                                   headers={"X-Tenant-Id": "shop-a"})
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(len(self.client.get("/campaigns", headers={"X-Tenant-Id": "shop-a"}).json()), 1)
+        self.assertEqual(self.client.get("/campaigns", headers={"X-Tenant-Id": "shop-b"}).json(), [])
+        self.assertEqual(self.client.get("/campaigns/1", headers={"X-Tenant-Id": "shop-b"}).status_code, 404)
+
+    def test_same_ids_coexist_in_two_tenants(self):
+        for tenant in ("shop-a", "shop-b"):
+            response = self.client.post("/loyalty/coupons", headers={"X-Tenant-Id": tenant},
+                                        json={"customer_id": "C002", "discount_toman": 50_000})
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.json()["code"], "VAFA-0001")
+        self.assertEqual(len(self.client.get("/loyalty/coupons", headers={"X-Tenant-Id": "shop-a"}).json()), 1)
+
+    def test_invalid_tenant_is_rejected(self):
+        for value in ("", "A", "has space", "x" * 41, "../etc"):
+            with self.subTest(value=value):
+                response = self.client.get("/campaigns", headers={"X-Tenant-Id": value})
+                self.assertEqual(response.status_code, 400)
+
+    def test_state_survives_a_process_cache_restart(self):
+        self.client.post("/campaigns", params={"customer_ids": "C001", "as_of": "2026-07-24"},
+                         headers={"X-Tenant-Id": "shop-a"})
+        store._cache.clear()  # simulate a fresh process reading the same database
+        rows = self.client.get("/campaigns", headers={"X-Tenant-Id": "shop-a"}).json()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["customer_id"], "C001")
+        self.assertEqual(rows[0]["status"], "pending")
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        delivery.reset()
+        campaigns.reset()
+        self.addCleanup(delivery.reset)
+        self.addCleanup(campaigns.reset)
+
+    def send(self, customer_id="C001", channel="instagram_dm", key="k1", as_of="2026-07-24"):
+        return self.client.post("/delivery/sends", params={"as_of": as_of},
+                                headers={"Idempotency-Key": key},
+                                json={"customer_id": customer_id, "channel": channel, "message_fa": "سلام"})
+
+    def test_send_is_idempotent(self):
+        first = self.send(key="same")
+        second = self.send(key="same")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(first.json()["send_id"], second.json()["send_id"])
+        self.assertEqual(len(self.client.get("/delivery/sends").json()), 1)
+
+    def test_missing_idempotency_key_is_rejected(self):
+        response = self.client.post("/delivery/sends", json={
+            "customer_id": "C001", "channel": "instagram_dm", "message_fa": "x"})
+        self.assertEqual(response.status_code, 422)
+
+    def test_consent_and_channel_rules(self):
+        self.assertEqual(self.send(customer_id="C013").status_code, 422)  # no consent at all
+        self.assertEqual(self.send(customer_id="C010").status_code, 422)  # do not disturb
+        self.assertEqual(self.send(channel="email").status_code, 422)
+        self.assertEqual(self.send(customer_id="NOPE").status_code, 404)
+
+    def test_cap_blocks_the_fifth_message(self):
+        for index in range(4):
+            self.assertEqual(self.send(key=f"k{index}").status_code, 200)
+        caps = self.client.get("/delivery/caps/C001", params={"as_of": "2026-07-24"}).json()
+        self.assertEqual((caps["used"], caps["remaining"]), (4, 0))
+        self.assertEqual(self.send(key="k5").status_code, 422)
+
+    def test_cap_window_is_rolling(self):
+        for index in range(4):
+            self.send(key=f"old{index}", as_of="2026-06-01")
+        later = self.client.get("/delivery/caps/C001", params={"as_of": "2026-07-24"}).json()
+        self.assertEqual(later["used"], 0)
+        self.assertEqual(self.send(key="fresh", as_of="2026-07-24").status_code, 200)
+
+    def test_ledger_drives_recommendations(self):
+        before = self.client.get("/next-best-action/C001", params={"as_of": "2026-07-24"}).json()
+        self.assertEqual(before["channel"], "instagram_dm")
+
+        # Opting out of one channel falls back to another consented channel, not to silence.
+        self.client.post("/delivery/unsubscribe", json={"customer_id": "C001", "channels": ["instagram_dm"]})
+        partial = self.client.get("/next-best-action/C001", params={"as_of": "2026-07-24"}).json()
+        self.assertEqual(partial["channel"], "whatsapp")
+
+        # Opting out of every channel suppresses marketing entirely.
+        self.client.post("/delivery/unsubscribe",
+                         json={"customer_id": "C001", "channels": ["whatsapp", "sms"]})
+        after = self.client.get("/next-best-action/C001", params={"as_of": "2026-07-24"}).json()
+        self.assertEqual(after["action_type"], "suppress")
+
+    def test_four_sends_trigger_fatigue(self):
+        for index in range(4):
+            self.send(key=f"f{index}")
+        decision = self.client.get("/next-best-action/C001", params={"as_of": "2026-07-24"}).json()
+        self.assertEqual(decision["action_type"], "monitor")
+
+    def test_resubscribe_restores_consent(self):
+        self.client.post("/delivery/unsubscribe", json={"customer_id": "C001", "channels": ["instagram_dm"]})
+        self.client.post("/delivery/resubscribe", json={"customer_id": "C001", "channels": ["instagram_dm"]})
+        self.assertNotEqual(
+            self.client.get("/next-best-action/C001", params={"as_of": "2026-07-24"}).json()["action_type"], "suppress")
+
+    def test_only_approved_campaigns_can_be_sent(self):
+        campaign = self.client.post("/campaigns", params={"customer_ids": "C001", "as_of": "2026-07-24"}).json()[0]
+        blocked = self.client.post(f"/campaigns/{campaign['campaign_id']}/send",
+                                   headers={"Idempotency-Key": "c1"})
+        self.assertEqual(blocked.status_code, 409)
+        self.client.post(f"/campaigns/{campaign['campaign_id']}/approve")
+        sent = self.client.post(f"/campaigns/{campaign['campaign_id']}/send",
+                                headers={"Idempotency-Key": "c1"})
+        self.assertEqual(sent.status_code, 200)
+        replay = self.client.post(f"/campaigns/{campaign['campaign_id']}/send",
+                                  headers={"Idempotency-Key": "c1"})
+        self.assertEqual(replay.json()["send_id"], sent.json()["send_id"])
+
+
+class GrowthTests(unittest.TestCase):
+    def setUp(self):
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        experiments.reset()
+        self.addCleanup(experiments.reset)
+
+    def test_sample_size_calculator(self):
+        small = self.client.get("/experiments/sample-size", params={"baseline_rate": 0.2, "minimum_detectable_effect": 0.5}).json()
+        large = self.client.get("/experiments/sample-size", params={"baseline_rate": 0.2, "minimum_detectable_effect": 0.1}).json()
+        self.assertGreater(large["required_per_variant"], small["required_per_variant"])
+        self.assertEqual(self.client.get("/experiments/sample-size", params={"baseline_rate": 0}).status_code, 422)
+
+    def test_holdout_requires_three_variants(self):
+        response = self.client.post("/experiments", json={
+            "name": "x", "variants": [{"name": "control"}, {"name": "holdout", "is_holdout": True}]})
+        self.assertEqual(response.status_code, 422)
+        response = self.client.post("/experiments", json={
+            "name": "x", "variants": [{"name": "holdout", "is_holdout": True}, {"name": "a"}, {"name": "b"}]})
+        self.assertEqual(response.status_code, 422)  # control must come first
+        ok = self.client.post("/experiments", json={
+            "name": "x", "variants": [{"name": "control"}, {"name": "treated"}, {"name": "holdout", "is_holdout": True}]})
+        self.assertEqual(ok.status_code, 201)
+
+    def test_stopping_rule_blocks_premature_conclusions(self):
+        created = self.client.post("/experiments", json={
+            "name": "powered", "variants": [{"name": "control"}, {"name": "treated"}],
+            "baseline_rate": 0.2, "minimum_detectable_effect": 0.5,
+        }).json()
+        required = created["required_sample_per_variant"]
+        self.assertIsNotNone(required)
+        for customer_id in ("C001", "C002", "C003"):
+            variant = self.client.post(f"/experiments/{created['experiment_id']}/assign",
+                                       params={"customer_id": customer_id}).json()["variant"]
+            self.client.post(f"/experiments/{created['experiment_id']}/outcomes",
+                             json={"customer_id": customer_id, "converted": variant == "treated"})
+        result = self.client.get(f"/experiments/{created['experiment_id']}").json()
+        self.assertFalse(result["is_conclusive"])
+        self.assertIn("حجم نمونه", result["note_fa"])
+
+    def test_attribution_requires_a_holdout(self):
+        plain = self.client.post("/experiments", json={
+            "name": "no holdout", "variants": [{"name": "control"}, {"name": "treated"}]}).json()
+        self.client.post(f"/experiments/{plain['experiment_id']}/assign", params={"customer_id": "C001"})
+        attribution = self.client.get("/attribution").json()
+        self.assertEqual(attribution["experiments"], [])
+        self.assertTrue(attribution["is_estimate"])
+
+        held = self.client.post("/experiments", json={
+            "name": "with holdout",
+            "variants": [{"name": "control"}, {"name": "treated"}, {"name": "holdout", "is_holdout": True}],
+        }).json()
+        assignment = {
+            customer_id: self.client.post(f"/experiments/{held['experiment_id']}/assign",
+                                          params={"customer_id": customer_id}).json()["variant"]
+            for customer_id in load_customers()
+        }
+        for customer_id, variant in assignment.items():
+            self.client.post(f"/experiments/{held['experiment_id']}/outcomes",
+                             json={"customer_id": customer_id, "converted": variant != "holdout",
+                                   "revenue_toman": 400_000})
+        row = self.client.get("/attribution").json()["experiments"][0]
+        self.assertTrue(row["measurable"])
+        self.assertEqual(row["holdout_rate"], 0.0)
+        self.assertGreater(row["incremental_conversions"], 0)
+
+    def test_clv_and_cohorts(self):
+        clv = self.client.get("/clv", params={"as_of": "2026-07-24"}).json()
+        self.assertEqual(len(clv), 17)
+        values = [row["clv_toman"] for row in clv]
+        self.assertEqual(values, sorted(values, reverse=True))
+        self.assertTrue(all(row["is_estimate"] for row in clv))
+        high = self.client.get("/clv", params={"as_of": "2026-07-24", "value_tier": "high"}).json()
+        self.assertTrue(all(row["value_tier"] == "high" for row in high))
+        self.assertEqual(self.client.get("/clv", params={"value_tier": "nope"}).status_code, 422)
+        self.assertEqual(self.client.get("/clv/NOPE").status_code, 404)
+
+        cohorts = self.client.get("/cohorts", params={"as_of": "2026-07-24"}).json()
+        self.assertTrue(cohorts["cohorts"])
+        self.assertEqual(sum(row["customers"] for row in cohorts["cohorts"]), 17)
+        for row in cohorts["cohorts"]:
+            self.assertLessEqual(row["retained_rate"], 1.0)
+            self.assertGreaterEqual(row["retained_rate"], 0.0)

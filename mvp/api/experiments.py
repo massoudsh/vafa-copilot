@@ -1,8 +1,9 @@
-"""A/B experiments and a revenue forecast with explicit assumptions.
+"""A/B experiments with power planning, an optional holdout, and incrementality.
 
 Experiments assign customers deterministically, record exposures and outcomes,
-and report per-variant conversion with a two-proportion z-test. Nothing is sent
-and all state is in memory.
+and report per-variant conversion with a two-proportion z-test. A variant marked
+as holdout receives no treatment and is used to estimate incremental lift.
+All state is tenant-scoped and persisted; nothing is sent.
 """
 
 from __future__ import annotations
@@ -10,20 +11,31 @@ from __future__ import annotations
 import math
 import zlib
 from dataclasses import dataclass, field
-from datetime import date
 from threading import Lock
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from engine.next_best_action import decide, load_cart_events, load_conversations, load_customers, run_all
+from engine.next_best_action import load_customers
+
+try:
+    from mvp.store import store
+    from mvp.tenancy import current_tenant
+except ModuleNotFoundError:  # imported as a top-level module by mvp/api/main.py
+    from store import store
+    from tenancy import current_tenant
 
 router = APIRouter(tags=["growth"])
 
+MODULE = "experiments"
 MIN_VARIANTS = 2
 MAX_VARIANTS = 4
 MAX_EXPERIMENTS = 30
+MIN_EXPOSURES = 30
+ALPHA = 0.05
+Z_ALPHA = 1.959964  # two-sided 95%
+Z_POWER = 0.841621  # 80% power
 
 # Documented assumptions, not measured results. Acceptance rates are per action
 # type and are deliberately conservative; the forecast is labelled as an estimate.
@@ -47,12 +59,15 @@ INCENTIVE_COST = {
     "care": 0.0,
 }
 
+_lock = Lock()
+
 
 class VariantIn(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     name: str = Field(min_length=1, max_length=40)
     weight: int = Field(default=1, ge=1, le=100)
+    is_holdout: bool = False
 
 
 class ExperimentRequest(BaseModel):
@@ -60,6 +75,8 @@ class ExperimentRequest(BaseModel):
 
     name: str = Field(min_length=1, max_length=60)
     variants: list[VariantIn] = Field(min_length=MIN_VARIANTS, max_length=MAX_VARIANTS)
+    baseline_rate: Optional[float] = Field(default=None, gt=0, lt=1)
+    minimum_detectable_effect: Optional[float] = Field(default=None, gt=0, lt=1)
 
 
 class OutcomeRequest(BaseModel):
@@ -73,11 +90,13 @@ class OutcomeRequest(BaseModel):
 class VariantResult(BaseModel):
     name: str
     weight: int
+    is_holdout: bool
     exposures: int
     conversions: int
     conversion_rate: float
     revenue_toman: int
     lift_vs_control: Optional[float] = None
+    lift_vs_holdout: Optional[float] = None
     p_value: Optional[float] = None
     is_significant: bool = False
 
@@ -88,6 +107,8 @@ class ExperimentResponse(BaseModel):
     variants: list[VariantResult]
     leader: Optional[str] = None
     is_conclusive: bool = False
+    required_sample_per_variant: Optional[int] = None
+    min_exposures: int
     note_fa: str
 
 
@@ -99,18 +120,35 @@ class Experiment:
     exposures: dict[str, str] = field(default_factory=dict)
     conversions: dict[str, bool] = field(default_factory=dict)
     revenue: dict[str, int] = field(default_factory=dict)
+    baseline_rate: Optional[float] = None
+    minimum_detectable_effect: Optional[float] = None
 
 
-_experiments: dict[int, Experiment] = {}
-_next_id = 1
-_lock = Lock()
+def _state(tenant: str | None = None) -> dict:
+    return store.load(tenant or current_tenant(), MODULE,
+                      lambda: {"experiments": {}, "next_id": 1})
 
 
-def reset() -> None:
-    global _next_id
-    with _lock:
-        _experiments.clear()
-        _next_id = 1
+def _save(state: dict, tenant: str | None = None) -> None:
+    store.save(tenant or current_tenant(), MODULE, state)
+
+
+def reset(tenant: str | None = None) -> None:
+    store.clear(tenant or current_tenant(), MODULE)
+
+
+def required_sample(baseline_rate: float, mde: float) -> int:
+    """Sample size per variant for a two-sided test at 95% confidence and 80% power.
+
+    ``mde`` is a relative effect: 0.1 means a 10% lift over the baseline.
+    """
+    p1 = baseline_rate
+    p2 = min(baseline_rate * (1 + mde), 0.999)
+    delta = abs(p2 - p1)
+    if delta == 0:
+        raise HTTPException(status_code=422, detail="اثر قابل تشخیص باید بزرگ‌تر از صفر باشد")
+    numerator = (Z_ALPHA + Z_POWER) ** 2 * (p1 * (1 - p1) + p2 * (1 - p2))
+    return int(math.ceil(numerator / delta ** 2))
 
 
 def assign_variant(experiment: Experiment, customer_id: str) -> str:
@@ -138,53 +176,99 @@ def two_proportion_p(control_hits: int, control_n: int, test_hits: int, test_n: 
     return round(math.erfc(z / math.sqrt(2)), 4)
 
 
+def _rates(experiment: Experiment) -> dict[str, tuple[int, int]]:
+    counts: dict[str, list[int]] = {variant.name: [0, 0] for variant in experiment.variants}
+    for customer_id, variant in experiment.exposures.items():
+        if variant not in counts:
+            continue
+        counts[variant][0] += 1
+        if experiment.conversions.get(customer_id):
+            counts[variant][1] += 1
+    return {name: (exposures, hits) for name, (exposures, hits) in counts.items()}
+
+
 def summarize(experiment: Experiment) -> ExperimentResponse:
+    rates = _rates(experiment)
+    variants = experiment.variants
+    holdout = next((variant.name for variant in variants if variant.is_holdout), None)
+    control = next((variant.name for variant in variants if not variant.is_holdout), None)
+    control_n, control_hits = rates.get(control, (0, 0)) if control else (0, 0)
+    holdout_n, holdout_hits = rates.get(holdout, (0, 0)) if holdout else (0, 0)
+    required = None
+    if experiment.baseline_rate and experiment.minimum_detectable_effect:
+        required = required_sample(experiment.baseline_rate, experiment.minimum_detectable_effect)
+
     results: list[VariantResult] = []
-    control = experiment.variants[0].name
-    control_hits = sum(1 for key, value in experiment.conversions.items()
-                       if experiment.exposures.get(key) == control and value)
-    control_n = sum(1 for value in experiment.exposures.values() if value == control)
-    for variant in experiment.variants:
-        exposed = [key for key, name in experiment.exposures.items() if name == variant.name]
-        hits = sum(1 for key in exposed if experiment.conversions.get(key))
-        revenue = sum(experiment.revenue.get(key, 0) for key in exposed)
-        rate = round(hits / len(exposed), 4) if exposed else 0.0
-        lift = p_value = None
+    for variant in variants:
+        exposures, hits = rates[variant.name]
+        revenue = sum(experiment.revenue.get(key, 0) for key, name in experiment.exposures.items()
+                      if name == variant.name)
+        rate = round(hits / exposures, 4) if exposures else 0.0
+        lift = lift_holdout = p_value = None
         significant = False
-        if variant.name != control and exposed and control_n:
+        if variant.name != control and exposures and control_n:
             control_rate = control_hits / control_n
             lift = round((rate - control_rate) / control_rate, 4) if control_rate else None
-            p_value = two_proportion_p(control_hits, control_n, hits, len(exposed))
-            significant = p_value is not None and p_value < 0.05
+            p_value = two_proportion_p(control_hits, control_n, hits, exposures)
+            significant = p_value is not None and p_value < ALPHA
+        if holdout and variant.name != holdout and exposures and holdout_n:
+            holdout_rate = holdout_hits / holdout_n
+            lift_holdout = round((rate - holdout_rate) / holdout_rate, 4) if holdout_rate else None
+        if required and exposures < required:
+            significant = False  # stopping rule: never declare before the planned sample
         results.append(VariantResult(
-            name=variant.name, weight=variant.weight, exposures=len(exposed), conversions=hits,
-            conversion_rate=rate, revenue_toman=revenue, lift_vs_control=lift,
+            name=variant.name, weight=variant.weight, is_holdout=variant.is_holdout,
+            exposures=exposures, conversions=hits, conversion_rate=rate,
+            revenue_toman=revenue, lift_vs_control=lift, lift_vs_holdout=lift_holdout,
             p_value=p_value, is_significant=significant,
         ))
-    conclusive = [item for item in results[1:] if item.is_significant]
+
+    conclusive = [item for item in results if item.is_significant and not item.is_holdout]
     leader = conclusive[0].name if conclusive else None
     if not any(item.exposures for item in results):
         note = "هنوز هیچ مشتری به این آزمایش اختصاص داده نشده است."
+    elif required and any(item.exposures < required for item in results):
+        note = f"حجم نمونه به حد برنامه‌ریزی‌شده ({required} در هر نسخه) نرسیده؛ نتیجه نگیرید."
     elif leader:
         note = f"«{leader}» تفاوت معناداری با گروه کنترل دارد (p < 0.05)، اما این نتیجه ساختگی و کوچک‌مقیاس است."
     else:
         note = "تفاوت معناداری دیده نمی‌شود؛ تا رسیدن به حجم نمونه‌ی کافی نتیجه نگیرید."
     return ExperimentResponse(
-        experiment_id=experiment.experiment_id, name=experiment.name,
-        variants=results, leader=leader, is_conclusive=bool(leader), note_fa=note,
+        experiment_id=experiment.experiment_id, name=experiment.name, variants=results,
+        leader=leader, is_conclusive=bool(leader), required_sample_per_variant=required,
+        min_exposures=MIN_EXPOSURES, note_fa=note,
     )
 
 
 def _find(experiment_id: int) -> Experiment:
-    experiment = _experiments.get(experiment_id)
+    experiment = _state()["experiments"].get(experiment_id)
     if experiment is None:
         raise HTTPException(404, "آزمایش یافت نشد")
     return experiment
 
 
+def all_experiments() -> list[Experiment]:
+    return list(_state()["experiments"].values())
+
+
+@router.get("/experiments/sample-size")
+def sample_size(
+    baseline_rate: Annotated[float, Query(gt=0, lt=1, description="Control conversion rate")],
+    minimum_detectable_effect: Annotated[float, Query(gt=0, lt=1, description="Relative lift to detect, e.g. 0.1")],
+):
+    return {
+        "baseline_rate": baseline_rate,
+        "minimum_detectable_effect": minimum_detectable_effect,
+        "alpha": ALPHA,
+        "power": 0.8,
+        "required_per_variant": required_sample(baseline_rate, minimum_detectable_effect),
+        "note_fa": "برای دو نسخه، حداقل دو برابر این عدد لازم است؛ این محاسبه فرض نمونه‌ی مستقل دارد.",
+    }
+
+
 @router.get("/experiments")
 def list_experiments():
-    return [summarize(experiment) for experiment in _experiments.values()]
+    return [summarize(experiment) for experiment in all_experiments()]
 
 
 @router.post("/experiments", response_model=ExperimentResponse, status_code=201)
@@ -192,13 +276,27 @@ def create_experiment(request: ExperimentRequest):
     names = [variant.name for variant in request.variants]
     if len(set(names)) != len(names):
         raise HTTPException(422, "نام نسخه‌ها باید یکتا باشد")
-    global _next_id
+    holdouts = [variant for variant in request.variants if variant.is_holdout]
+    if len(holdouts) > 1:
+        raise HTTPException(422, "فقط یک نسخه می‌تواند هولداوت باشد")
+    if holdouts and len(request.variants) < 3:
+        raise HTTPException(422, "با هولداوت، آزمایش باید حداقل سه نسخه داشته باشد")
+    if holdouts and request.variants[0].is_holdout:
+        raise HTTPException(422, "نسخه‌ی اول باید گروه کنترل باشد، نه هولداوت")
+    if request.baseline_rate is not None and request.minimum_detectable_effect is None:
+        raise HTTPException(422, "برای برنامه‌ریزی نمونه، هر دو نرخ پایه و اثر قابل تشخیص لازم است")
     with _lock:
-        if len(_experiments) >= MAX_EXPERIMENTS:
+        state = _state()
+        if len(state["experiments"]) >= MAX_EXPERIMENTS:
             raise HTTPException(422, "سقف آزمایش‌های فعال پر شده است")
-        experiment = Experiment(_next_id, request.name, request.variants)
-        _next_id += 1
-        _experiments[experiment.experiment_id] = experiment
+        experiment = Experiment(
+            state["next_id"], request.name, request.variants,
+            baseline_rate=request.baseline_rate,
+            minimum_detectable_effect=request.minimum_detectable_effect,
+        )
+        state["next_id"] += 1
+        state["experiments"][experiment.experiment_id] = experiment
+        _save(state)
     return summarize(experiment)
 
 
@@ -213,23 +311,32 @@ def assign(experiment_id: int, customer_id: str = Query(min_length=1, max_length
     if customer_id not in load_customers():
         raise HTTPException(404, "مشتری یافت نشد")
     with _lock:
+        state = _state()
+        experiment = state["experiments"][experiment_id]
         variant = assign_variant(experiment, customer_id)
         experiment.exposures.setdefault(customer_id, variant)
-    return {"experiment_id": experiment_id, "customer_id": customer_id, "variant": experiment.exposures[customer_id]}
+        _save(state)
+    return {"experiment_id": experiment_id, "customer_id": customer_id,
+            "variant": experiment.exposures[customer_id]}
 
 
 @router.post("/experiments/{experiment_id}/outcomes", response_model=ExperimentResponse)
 def record_outcome(experiment_id: int, request: OutcomeRequest):
-    experiment = _find(experiment_id)
-    if request.customer_id not in experiment.exposures:
-        raise HTTPException(409, "این مشتری هنوز به آزمایش اختصاص داده نشده است")
+    _find(experiment_id)
     with _lock:
+        state = _state()
+        experiment = state["experiments"][experiment_id]
+        if request.customer_id not in experiment.exposures:
+            raise HTTPException(409, "این مشتری هنوز به آزمایش اختصاص داده نشده است")
         experiment.conversions[request.customer_id] = request.converted
         experiment.revenue[request.customer_id] = request.revenue_toman if request.converted else 0
+        _save(state)
     return summarize(experiment)
 
 
-def forecast(as_of: date) -> dict:
+def forecast(as_of):
+    from engine.next_best_action import run_all
+
     customers = load_customers()
     actions = run_all(as_of)
     rows = []
@@ -274,34 +381,4 @@ def forecast(as_of: date) -> dict:
         "estimated_revenue_toman": round(gross),
         "estimated_net_toman": round(net),
         "by_action": sorted(grouped.values(), key=lambda row: -row["estimated_net_toman"]),
-    }
-
-
-@router.get("/forecast")
-def get_forecast(as_of: Annotated[Optional[date], Query()] = None):
-    return forecast(as_of or date.today())
-
-
-@router.get("/forecast/{customer_id}")
-def customer_forecast(customer_id: str, as_of: Annotated[Optional[date], Query()] = None):
-    as_of = as_of or date.today()
-    customers = load_customers()
-    if customer_id not in customers:
-        raise HTTPException(404, "مشتری یافت نشد")
-    action = decide(customers[customer_id], load_cart_events().get(customer_id, []),
-                    load_conversations().get(customer_id, []), as_of)
-    rate = ACCEPTANCE_RATES.get(action.action_type)
-    if rate is None:
-        return {"customer_id": customer_id, "action_type": action.action_type,
-                "estimated_revenue_toman": 0, "is_estimate": True, "note_fa": "برای این اقدام پیش‌بینی درآمد تعریف نشده است."}
-    expected = customers[customer_id].avg_order_value * rate
-    cost = expected * INCENTIVE_COST.get(action.action_type, 0.0)
-    return {
-        "customer_id": customer_id,
-        "action_type": action.action_type,
-        "assumed_acceptance_rate": rate,
-        "estimated_revenue_toman": round(expected),
-        "estimated_net_toman": round(expected - cost),
-        "is_estimate": True,
-        "note_fa": "برآورد بر پایه‌ی AOV و نرخ پذیرش فرضی؛ نتیجه‌ی قطعی نیست.",
     }

@@ -1,4 +1,4 @@
-"""Mock-data API with an in-memory campaign review queue; nothing is sent."""
+"""Mock-data API with a persisted campaign queue and delivery ledger; nothing is sent."""
 
 import os
 import sys
@@ -10,12 +10,14 @@ from typing import Annotated, Optional
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 if __package__:
-    from . import automation, campaigns, customers, experiments, integrations, loyalty, segments
+    from . import automation, campaigns, customers, delivery, experiments, growth, integrations, loyalty, segments
 else:
     import automation
     import campaigns
     import customers
+    import delivery
     import experiments
+    import growth
     import integrations
     import loyalty
     import segments
@@ -38,8 +40,15 @@ app = FastAPI(
     description="Synthetic-data demo with a review-only campaign queue, loyalty club, "
     "automation journeys, and store integrations. Dates control signal evaluation only; "
     "customer aggregates remain a fixed snapshot; no message is ever sent.",
-    version="0.6.0",
+    version="0.7.0",
 )
+
+try:
+    from mvp.tenancy import TENANT_HEADER, TenantMiddleware
+except ModuleNotFoundError:
+    from tenancy import TENANT_HEADER, TenantMiddleware
+
+app.add_middleware(TenantMiddleware)
 
 allow_origins = [origin.strip() for origin in os.getenv("VAFA_CORS_ORIGINS", "").split(",") if origin.strip()]
 if allow_origins:
@@ -47,7 +56,7 @@ if allow_origins:
         CORSMiddleware,
         allow_origins=allow_origins,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Idempotency-Key", TENANT_HEADER],
     )
 
 LANDING_FILE = Path(__file__).resolve().parents[2] / "landing" / "index.html"
@@ -84,11 +93,28 @@ def demo():
 
 app.include_router(customers.router)
 app.include_router(campaigns.router)
+app.include_router(delivery.router)
+app.include_router(delivery.campaign_router)
 app.include_router(loyalty.router)
 app.include_router(automation.router)
 app.include_router(integrations.router)
 app.include_router(segments.router)
 app.include_router(experiments.router)
+app.include_router(growth.router)
+
+
+def _decide_all(as_of: Optional[date]) -> list[NextBestAction]:
+    customers = load_customers()
+    cart_events = load_cart_events()
+    conversations = load_conversations()
+    evaluation_date = as_of or date.today()
+    return [
+        decide(
+            customer, cart_events.get(customer_id, []), conversations.get(customer_id, []), as_of,
+            delivery.effective_signals(customer_id, evaluation_date),
+        )
+        for customer_id, customer in customers.items()
+    ]
 
 
 @app.get("/next-best-action", response_model=list[NextBestAction])
@@ -100,13 +126,7 @@ def all_actions(
     city: City = None,
 ):
     customers = load_customers()
-    cart_events = load_cart_events()
-    conversations = load_conversations()
-    actions = [
-        decide(customer, cart_events.get(customer_id, []), conversations.get(customer_id, []), as_of)
-        for customer_id, customer in customers.items()
-    ]
-    return filter_actions(actions, customers, action_type, urgency, channel, city)
+    return filter_actions(_decide_all(as_of), customers, action_type, urgency, channel, city)
 
 
 def filter_actions(actions, customers, action_type=None, urgency=None, channel=None, city=None):
@@ -128,13 +148,7 @@ def analytics(
     city: City = None,
 ):
     customers = load_customers()
-    cart_events = load_cart_events()
-    conversations = load_conversations()
-    actions = [
-        decide(customer, cart_events.get(customer_id, []), conversations.get(customer_id, []), as_of)
-        for customer_id, customer in customers.items()
-    ]
-    filtered = filter_actions(actions, customers, action_type, urgency, channel, city)
+    filtered = filter_actions(_decide_all(as_of), customers, action_type, urgency, channel, city)
     return {
         "snapshot_date": as_of or date.today(),
         "total_customers": len(customers),
@@ -156,4 +170,7 @@ def one_action(customer_id: str, as_of: AsOf = None):
         raise HTTPException(status_code=404, detail="مشتری یافت نشد")
     cart_events = load_cart_events()
     convs = load_conversations()
-    return decide(customers[customer_id], cart_events.get(customer_id, []), convs.get(customer_id, []), as_of)
+    return decide(
+        customers[customer_id], cart_events.get(customer_id, []), convs.get(customer_id, []), as_of,
+        delivery.effective_signals(customer_id, as_of or date.today()),
+    )

@@ -1,4 +1,4 @@
-"""In-memory marketing automation journeys: triggers, delays, conditions, quiet hours, caps.
+"""Tenant-scoped marketing automation journeys: triggers, delays, conditions, quiet hours, caps.
 
 Executing a journey only records a plan of steps; nothing is sent and no
 delivery ledger exists, so caps are checked against the synthetic plan only.
@@ -16,6 +16,13 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from engine.next_best_action import Customer, decide, load_cart_events, load_conversations, load_customers
+
+try:
+    from mvp.store import store
+    from mvp.tenancy import current_tenant
+except ModuleNotFoundError:  # imported as a top-level module by mvp/api/main.py
+    from store import store
+    from tenancy import current_tenant
 
 router = APIRouter(prefix="/automation", tags=["automation"])
 
@@ -90,16 +97,20 @@ class Journey:
     created_on: date = field(default_factory=date.today)
 
 
-_journeys: dict[int, Journey] = {}
-_next_id = 1
+MODULE = "automation"
 _lock = Lock()
 
 
-def reset() -> None:
-    global _next_id
-    with _lock:
-        _journeys.clear()
-        _next_id = 1
+def _state(tenant: str | None = None) -> dict:
+    return store.load(tenant or current_tenant(), MODULE, lambda: {"journeys": {}, "next_id": 1})
+
+
+def _save(state: dict, tenant: str | None = None) -> None:
+    store.save(tenant or current_tenant(), MODULE, state)
+
+
+def reset(tenant: str | None = None) -> None:
+    store.clear(tenant or current_tenant(), MODULE)
 
 
 def _response(journey: Journey) -> JourneyResponse:
@@ -110,7 +121,7 @@ def _response(journey: Journey) -> JourneyResponse:
 
 
 def _find(journey_id: int) -> Journey:
-    journey = _journeys.get(journey_id)
+    journey = _state()["journeys"].get(journey_id)
     if journey is None:
         raise HTTPException(status_code=404, detail="مسیر خودکار یافت نشد")
     return journey
@@ -146,7 +157,7 @@ def condition_holds(condition: str, action_type: str, urgency: str) -> bool:
 
 @router.get("", response_model=list[JourneyResponse])
 def list_journeys():
-    return [_response(journey) for journey in _journeys.values()]
+    return [_response(journey) for journey in _state()["journeys"].values()]
 
 
 @router.post("", response_model=JourneyResponse, status_code=201)
@@ -154,11 +165,12 @@ def create_journey(request: JourneyRequest):
     for step in request.steps:
         if step.condition not in {"always", "consent", "high_urgency"}:
             raise HTTPException(status_code=422, detail=f"شرط نامعتبر: {step.condition}")
-    global _next_id
     with _lock:
-        journey = Journey(_next_id, request.name.strip(), request.trigger, request.steps)
-        _next_id += 1
-        _journeys[journey.journey_id] = journey
+        state = _state()
+        journey = Journey(state["next_id"], request.name.strip(), request.trigger, request.steps)
+        state["next_id"] += 1
+        state["journeys"][journey.journey_id] = journey
+        _save(state)
     return _response(journey)
 
 
@@ -208,6 +220,9 @@ def get_journey(journey_id: int):
 def set_state(journey_id: int, state: str):
     if state not in {"pause", "resume"}:
         raise HTTPException(status_code=404, detail="عملیات یافت نشد")
-    journey = _find(journey_id)
-    journey.enabled = state == "resume"
+    with _lock:
+        store_state = _state()
+        journey = _find(journey_id)
+        journey.enabled = state == "resume"
+        _save(store_state)
     return _response(journey)
