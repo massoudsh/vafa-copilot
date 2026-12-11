@@ -23,8 +23,16 @@ python3 -m venv .venv
 .venv/bin/python -m unittest discover -s mvp -p 'test_*.py' -v
 
 # اجرای API در محیط توسعه‌ی خودتان
-.venv/bin/uvicorn mvp.api.main:app --port 8000
+# اگر Docker روی 8000 در حال اجراست، از پورت دیگری استفاده کنید
+.venv/bin/uvicorn mvp.api.main:app --port 8001
 ```
+
+اگر خطای `address already in use` گرفتید، یعنی پورت اشغال است. یا کانتینر را ببندید
+(`docker compose down`) یا پورت دیگری بدهید (`--port 8001`). برای دیدن اینکه چه چیزی
+پورت را گرفته: `lsof -nP -iTCP:8000 -sTCP:LISTEN`.
+
+Docker و اجرای محلی دیتابیس جداگانه دارند (کانتینر روی volume خودش، اجرای محلی روی
+`var/vafa.db`)، بنابراین داده‌شان با هم قاطی نمی‌شود؛ تنها تضاد واقعی همان پورت است.
 
 ## Docker (synthetic demo only)
 
