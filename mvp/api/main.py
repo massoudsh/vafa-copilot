@@ -22,9 +22,9 @@ else:
     import loyalty
     import segments
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from engine.next_best_action import (
     DEMO_DATE,
     NextBestAction,
@@ -70,7 +70,10 @@ AsOf = Annotated[date | None, Query(description="Evaluation date (YYYY-MM-DD); d
 
 
 @app.get("/")
-def root():
+def root(request: Request):
+    """Health JSON for tools; browsers are sent to the dashboard instead."""
+    if "text/html" in (request.headers.get("accept") or ""):
+        return RedirectResponse(url="/dashboard", status_code=307)
     return {"status": "ok", "service": "next-best-action-api"}
 
 

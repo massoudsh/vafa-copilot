@@ -72,7 +72,7 @@ Docker Compose uses host networking only while building so pip can use the host 
 
 | مسیر GET | نتیجه |
 |---|---|
-| `/` | وضعیت سرویس |
+| `/` | در مرورگر به `/dashboard` هدایت می‌شود؛ برای ابزارها و health check همان JSON وضعیت سرویس برمی‌گردد |
 | `/demo` | تاریخ snapshot، تعداد مشتریان و توزیع ۹ نوع اقدام |
 | `/analytics?as_of=2026-07-24` | خلاصه‌ی داشبورد: تعداد کل، قابل اقدام، فوریت، کانال، شهر و نوع اقدام |
 | `/analytics?urgency=high&city=تهران` | همان خلاصه با فیلتر فوریت و شهر |

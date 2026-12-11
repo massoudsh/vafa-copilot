@@ -128,6 +128,17 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["status"], "ok")
 
+    def test_root_sends_browsers_to_the_dashboard(self):
+        browser = self.client.get("/", headers={"Accept": "text/html,application/xhtml+xml"}, follow_redirects=False)
+        self.assertEqual(browser.status_code, 307)
+        self.assertEqual(browser.headers["location"], "/dashboard")
+        # Health checks (no Accept header, or JSON) still get the plain health payload.
+        for headers in ({}, {"Accept": "*/*"}, {"Accept": "application/json"}):
+            with self.subTest(headers=headers):
+                response = self.client.get("/", headers=headers, follow_redirects=False)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["status"], "ok")
+
     def test_demo_metadata_and_action_coverage(self):
         response = self.client.get("/demo")
         self.assertEqual(response.status_code, 200)

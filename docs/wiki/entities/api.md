@@ -3,7 +3,7 @@
 > FastAPI demo serving synthetic retention recommendations, a campaign review queue, a loyalty club, automation journeys, and store integrations; no messages are sent.
 
 ## Routes
-- `GET /` — service status.
+- `GET /` — health JSON, or a 307 redirect to `/dashboard` when the request accepts `text/html` (browsers). Docker health checks send no `Accept` header and still receive JSON.
 - `GET /demo` — fixed synthetic snapshot metadata.
 - `GET /analytics` — dashboard aggregates: matching customers, actionable count, high urgency, action/channel/city distributions.
 - `GET /next-best-action` — all decisions with optional `as_of`, `action_type`, `urgency`, `channel`, and `city` filters.
